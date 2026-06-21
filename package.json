@@ -177,9 +177,11 @@
     "electron-builder": "^26.8.1"
   },
   "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.67.0",
     "electron-updater": "^6.8.3",
     "htmlparser2": "^12.0.0",
     "koffi": "^2.15.2",
+    "uuid": "^9.0.1",
     "ws": "^8.21.0"
   }
 }

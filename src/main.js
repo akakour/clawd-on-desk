@@ -1,4 +1,4 @@
-const { app, BrowserWindow, screen, ipcMain, globalShortcut, nativeTheme, dialog, shell, nativeImage, powerSaveBlocker, clipboard } = require("electron");
+const { app, BrowserWindow, screen, ipcMain, globalShortcut, nativeTheme, dialog, shell, nativeImage, powerSaveBlocker, clipboard, safeStorage } = require("electron");
 // ── Linux/Wayland: relaunch under XWayland so the pet is draggable (issue #441) ──
 // Native Wayland ignores client-side window positioning and blocks global cursor
 // queries, so the pet spawns centered, can't be dragged, and has no tracking;
@@ -209,6 +209,9 @@ const SIZES = {
 // `_settingsController.applyUpdate()`, which auto-persists.
 const prefsModule = require("./prefs");
 const { createSettingsController } = require("./settings-controller");
+const { decryptAppSecret } = require("./feishu-security");
+const { createFeishuApprovalClient } = require("./feishu-approval-client");
+const { LocalBrokerSupervisor } = require("./services/broker");
 const { createTranslator, i18n, SUPPORTED_LANGS } = require("./i18n");
 const {
   getBubblePolicy,
@@ -300,6 +303,20 @@ let _telegramMigrationController = null;
 let telegramNativeRunner = null;
 let telegramCompanion = null;
 let telegramDirectSend = null;
+let feishuApprovalClient = null;
+let feishuApprovalClientKey = "";
+let feishuBrokerSyncPromise = Promise.resolve();
+let feishuBrokerConfigSignature = "";
+let feishuPlainSecretMigrationInProgress = false;
+let feishuBrokerQuitShutdownDone = false;
+let feishuBrokerQuitShutdownPending = false;
+let beforeQuitCleanupDone = false;
+const feishuBrokerSupervisor = new LocalBrokerSupervisor({
+  log: (message, detail) => {
+    const suffix = detail && detail.message ? detail.message : (detail ? JSON.stringify(detail) : "");
+    console.warn(`Clawd: Feishu broker ${message}${suffix ? `: ${suffix}` : ""}`);
+  },
+});
 let suppressTelegramApprovalSidecarSync = 0;
 let hardwareBuddyAdapter = null;
 let hardwareBuddyStatus = null;
@@ -363,6 +380,31 @@ const _settingsController = createSettingsController({
       themeRuntime.refreshActiveThemeHitboxOverrides(id, overrideMap),
     getThemeInfo: (id) => themeRuntime.getThemeInfo(id),
     removeThemeDir: (id) => themeRuntime.removeThemeDir(id),
+    safeStorage,
+    feishu: {
+      async testConnection() {
+        const configured = await ensureFeishuBrokerConfigured();
+        if (configured.status !== "ok") return configured;
+        const result = await configured.client.testConnection();
+        return result && result.ok === false
+          ? { status: "error", message: result.error && result.error.message ? result.error.message : "Feishu connection test failed" }
+          : { status: "ok", message: result && result.message ? result.message : "飞书测试消息已发送", result };
+      },
+      async getMyOpenId() {
+        const configured = await ensureFeishuBrokerConfigured();
+        if (configured.status !== "ok") return configured;
+        const result = await configured.client.getMyOpenId();
+        return result && result.ok === false
+          ? { status: "error", message: result.error && result.error.message ? result.error.message : "Feishu OpenID lookup failed" }
+          : { status: "ok", openId: result && result.result ? result.result.openId : result.openId, result };
+      },
+      async getStatus() {
+        const health = await feishuBrokerSupervisor.checkHealth().catch((err) => ({ ok: false, error: err && err.message ? err.message : String(err || "unknown error") }));
+        const payload = health && health.status ? health.status : { connectionState: "stopped", started: false, lastError: health && health.error ? health.error : "" };
+        emitFeishuStatus(payload);
+        return { status: "ok", broker: health, feishu: payload };
+      },
+    },
     globalShortcut,
     shortcutHandlers,
     // The controller is created before shortcutRuntime because each side needs
@@ -1230,6 +1272,11 @@ const _permCtx = {
   clearShortcutFailure: (actionId) => shortcutRuntime.clearFailure(actionId),
   repositionUpdateBubble: () => repositionUpdateBubble(),
   getTelegramApprovalClient: () => getTelegramApprovalClient(),
+  getFeishuApprovalClient: () => getFeishuApprovalClient(),
+  getFeishuApprovalTimeoutSeconds: () => {
+    const cfg = _settingsController.get("feishu") || {};
+    return Number.isFinite(cfg.timeoutSeconds) ? cfg.timeoutSeconds : 300;
+  },
   onPermissionsChanged: () => {
     if (hardwareBuddyAdapter) hardwareBuddyAdapter.notifyPermissionsChanged();
   },
@@ -1846,6 +1893,132 @@ function getTelegramApprovalClient() {
 // sendNotification surface, so legacy users silently lack completion pings
 // (Settings copy must say so — tracked for a follow-up UI pass). Unlike
 // getTelegramApprovalClient this never falls back to the sidecar.
+function migrateFeishuSecretToPlaintext(cfg, appSecret) {
+  if (feishuPlainSecretMigrationInProgress || cfg.appSecret || !appSecret) return;
+  feishuPlainSecretMigrationInProgress = true;
+  setImmediate(() => {
+    try {
+      _settingsController.applyUpdate("feishu", {
+        ...(_settingsController.get("feishu") || cfg),
+        appSecret,
+        appSecretEncrypted: "",
+      });
+    } finally {
+      feishuPlainSecretMigrationInProgress = false;
+    }
+  });
+}
+
+function buildFeishuBrokerConfig(configOverride = null) {
+  const cfg = configOverride || _settingsController.get("feishu") || {};
+  if (!cfg.enabled || !cfg.appId) return null;
+  let appSecret = String(cfg.appSecret || "").trim();
+  if (!appSecret && cfg.appSecretEncrypted) {
+    const secret = decryptAppSecret(cfg.appSecretEncrypted, safeStorage);
+    if (secret && secret.status === "ok" && secret.secret) {
+      appSecret = secret.secret;
+      migrateFeishuSecretToPlaintext(cfg, appSecret);
+    }
+  }
+  if (!appSecret) return null;
+  const receiveId = cfg.receiveType === "group" ? cfg.groupId : cfg.openId;
+  if (!receiveId) return null;
+  return {
+    enabled: cfg.enabled === true,
+    approvalEnabled: cfg.approvalEnabled === true,
+    notificationsEnabled: cfg.notificationsEnabled === true,
+    remoteCommandEnabled: cfg.remoteCommandEnabled === true,
+    highRiskCommandEnabled: cfg.highRiskCommandEnabled === true,
+    brokerHeartbeatEnabled: cfg.brokerHeartbeatEnabled === true,
+    appId: cfg.appId,
+    appSecret,
+    receiveId,
+    receiveType: cfg.receiveType,
+    receiveIdType: cfg.receiveType === "group" ? "chat_id" : "open_id",
+    timeoutSeconds: cfg.timeoutSeconds,
+    whiteList: cfg.whiteList || [],
+  };
+}
+
+function getFeishuApprovalClient() {
+  const brokerConfig = buildFeishuBrokerConfig();
+  if (!brokerConfig || !brokerConfig.approvalEnabled) return null;
+  const key = JSON.stringify({ ...brokerConfig, appSecret: "***" });
+  if (!feishuApprovalClient || feishuApprovalClientKey !== key) {
+    if (feishuApprovalClient && typeof feishuApprovalClient.stop === "function") {
+      feishuApprovalClient.stop().catch(() => {});
+    }
+    feishuApprovalClientKey = key;
+    feishuApprovalClient = createFeishuApprovalClient(brokerConfig, {
+      supervisor: feishuBrokerSupervisor,
+    });
+  }
+  return feishuApprovalClient;
+}
+
+async function ensureFeishuBrokerConfigured() {
+  const brokerConfig = buildFeishuBrokerConfig();
+  if (!brokerConfig) return { status: "error", message: "Feishu config is incomplete" };
+  const client = await feishuBrokerSupervisor.ensureRunning();
+  const status = await client.configure(brokerConfig);
+  emitFeishuStatus(status);
+  return { status: "ok", client };
+}
+
+function queueFeishuBrokerSync(reason = "settings", configOverride = null) {
+  feishuBrokerSyncPromise = feishuBrokerSyncPromise
+    .catch(() => {})
+    .then(() => syncFeishuBrokerFromSettings(reason, configOverride));
+  return feishuBrokerSyncPromise;
+}
+
+async function syncFeishuBrokerFromSettings(reason = "settings", configOverride = null) {
+  const brokerConfig = buildFeishuBrokerConfig(configOverride);
+  const signature = brokerConfig ? JSON.stringify({ ...brokerConfig, appSecret: "***" }) : "";
+  feishuBrokerConfigSignature = signature;
+  feishuApprovalClient = null;
+  feishuApprovalClientKey = "";
+
+  if (!brokerConfig) {
+    const health = await feishuBrokerSupervisor.checkHealth().catch(() => null);
+    if (health && health.ok) {
+      await feishuBrokerSupervisor.client.shutdown().catch(async () => {
+        await feishuBrokerSupervisor.client.configure({ enabled: false }).catch(() => null);
+        feishuBrokerSupervisor.stop();
+      });
+    }
+    emitFeishuStatus({ connectionState: "disabled", started: false, reason });
+    return { status: "ok", reason: "disabled" };
+  }
+
+  const client = await feishuBrokerSupervisor.ensureRunning();
+  const status = await client.configure(brokerConfig);
+  emitFeishuStatus(status);
+  return { status: "ok", reason: "configured", status: status && status.status ? status.status : status };
+}
+
+async function shutdownFeishuBrokerForQuit() {
+  if (feishuBrokerQuitShutdownDone) return;
+  feishuBrokerQuitShutdownDone = true;
+  feishuApprovalClient = null;
+  feishuApprovalClientKey = "";
+  const health = await feishuBrokerSupervisor.checkHealth().catch(() => null);
+  if (health && health.ok) {
+    await feishuBrokerSupervisor.client.shutdown().catch(async () => {
+      await feishuBrokerSupervisor.client.configure({ enabled: false }).catch(() => null);
+      feishuBrokerSupervisor.stop();
+    });
+  } else {
+    feishuBrokerSupervisor.stop();
+  }
+  emitFeishuStatus({ connectionState: "stopped", started: false, reason: "app-quit" });
+}
+
+function emitFeishuStatus(status) {
+  const payload = status && status.status ? status.status : status;
+  if (payload) sendToRenderer("feishu:status-changed", payload);
+}
+
 function getTelegramCompanionClient() {
   const controller = _telegramMigrationController;
   if (controller && typeof controller.getSnapshot === "function") {
@@ -3034,6 +3207,12 @@ _settingsController.subscribeKey("tgApproval", () => {
   if (suppressTelegramApprovalSidecarSync > 0) return;
   queueTelegramApprovalSidecarSync("settings");
 });
+_settingsController.subscribeKey("feishu", (feishuConfig) => {
+  queueFeishuBrokerSync("settings", feishuConfig).catch((err) => {
+    console.warn("Clawd: Feishu broker sync failed:", err && err.message ? err.message : err);
+    emitFeishuStatus({ connectionState: "error", started: false, lastError: err && err.message ? err.message : String(err || "unknown error") });
+  });
+});
 _settingsController.subscribeKey("mobilePreviewEnabled", async (enabled) => {
   if (enabled) {
     if (!_lanWss) {
@@ -3653,6 +3832,10 @@ if (!gotTheLock) {
     // Dock tile matches neighbor apps. The build-time icon.png sits ~72.6%
     // (looks small); the earlier full-bleed dock-icon.png looked oversized
     // (issue #416). Source preserved at assets/source/dock-icon-fullbleed.png.
+    queueFeishuBrokerSync("startup").catch((err) => {
+      console.warn("Clawd: Feishu broker startup skipped:", err && err.message);
+    });
+
     if (isMac && app.dock && _settingsController.get("showDock") !== false) {
       try {
         app.dock.setIcon(path.join(__dirname, "..", "assets", "dock-icon.png"));
@@ -3748,8 +3931,23 @@ if (!gotTheLock) {
     try { startUpdateScheduler(); } catch (err) { updateLog(`scheduler start failed: ${err && err.message}`); }
   });
 
-  app.on("before-quit", () => {
+  app.on("before-quit", (event) => {
     isQuitting = true;
+    if (!feishuBrokerQuitShutdownDone) {
+      event.preventDefault();
+      if (!feishuBrokerQuitShutdownPending) {
+        feishuBrokerQuitShutdownPending = true;
+        shutdownFeishuBrokerForQuit()
+          .catch((err) => console.warn("Clawd: Feishu broker shutdown on quit failed:", err && err.message ? err.message : err))
+          .finally(() => {
+            feishuBrokerQuitShutdownPending = false;
+            app.quit();
+          });
+      }
+      return;
+    }
+    if (beforeQuitCleanupDone) return;
+    beforeQuitCleanupDone = true;
     try { stopUpdateScheduler(); } catch {}
     releasePowerSaveBlocker();
     flushRuntimeStateToPrefs();

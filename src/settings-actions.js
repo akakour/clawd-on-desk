@@ -126,10 +126,12 @@ const {
   validateTelegramApproval,
   validateTelegramBotToken,
 } = require("./telegram-approval-settings");
+const { validateFeishuSettings } = require("./feishu-settings");
 const { EVENTS: TELEGRAM_MIGRATION_EVENTS } = require("./telegram-migration-state");
 const {
   validateHardwareBuddySettings,
 } = require("./hardware-buddy-settings");
+const { encryptAppSecret } = require("./feishu-security");
 
 const TELEGRAM_MIGRATION_RENDERER_EVENTS = new Set([
   TELEGRAM_MIGRATION_EVENTS.USER_TEST_NATIVE,
@@ -439,6 +441,9 @@ const updateRegistry = {
   },
   tgApproval(value) {
     return validateTelegramApproval(value);
+  },
+  feishu(value) {
+    return validateFeishuSettings(value);
   },
 
   // v0.9.0 spike: persisted migration state across restarts. Shape:
@@ -1260,6 +1265,42 @@ const repairDoctorIssue = createRepairDoctorIssue({
 // main-side via the injected resolveTextScaleDisplayKey dep. Without display
 // context (tests, headless) fall back to committing the legacy global so the
 // slider still works.
+function feishuEncryptSecret(payload, deps = {}) {
+  const appSecret = payload && typeof payload.appSecret === "string" ? payload.appSecret : "";
+  if (!appSecret) return { status: "error", message: "AppSecret is required" };
+  const result = encryptAppSecret(appSecret, deps.safeStorage);
+  if (result.status !== "ok") return { status: result.status || "error", message: result.message || "AppSecret encryption failed" };
+  return { status: "ok", encrypted: result.encrypted };
+}
+
+function feishuTestConnection(payload, deps = {}) {
+  if (deps.feishu && typeof deps.feishu.testConnection === "function") {
+    return deps.feishu.testConnection(payload || {});
+  }
+  return { status: "ok", message: "Feishu connection test is not wired yet" };
+}
+
+function feishuGetMyOpenId(payload, deps = {}) {
+  if (deps.feishu && typeof deps.feishu.getMyOpenId === "function") {
+    return deps.feishu.getMyOpenId(payload || {});
+  }
+  return { status: "error", message: "Feishu OpenID lookup is unavailable" };
+}
+
+function feishuStatus(payload, deps = {}) {
+  if (deps.feishu && typeof deps.feishu.getStatus === "function") {
+    return deps.feishu.getStatus(payload || {});
+  }
+  return { status: "error", message: "Feishu status is unavailable" };
+}
+
+function feishuTestWebhook(payload, deps = {}) {
+  if (deps.feishu && typeof deps.feishu.testWebhook === "function") {
+    return deps.feishu.testWebhook(payload || {});
+  }
+  return { status: "ok", message: "Webhook test is not wired yet" };
+}
+
 function setTextScaleForDisplay(payload, deps) {
   const value = Number(payload && payload.value);
   if (!isValidTextScale(value)) {
@@ -1326,6 +1367,11 @@ const commandRegistry = {
   "telegramApproval.status": telegramApprovalStatus,
   "telegramApproval.tokenInfo": telegramApprovalTokenInfo,
   "telegramApproval.test": telegramApprovalSendTest,
+  "feishu.encryptSecret": feishuEncryptSecret,
+  "feishu.testConnection": feishuTestConnection,
+  "feishu.getMyOpenId": feishuGetMyOpenId,
+  "feishu.status": feishuStatus,
+  "feishu.testWebhook": feishuTestWebhook,
   "telegramMigration.snapshot": telegramMigrationSnapshot,
   "telegramMigration.dispatch": telegramMigrationDispatch,
 };

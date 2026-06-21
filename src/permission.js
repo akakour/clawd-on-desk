@@ -11,6 +11,8 @@ const {
   CLAWD_SERVER_HEADER,
   CLAWD_SERVER_ID,
 } = require("../hooks/server-config");
+const { buildApprovalRequestFromPermission } = require("./approval-request-normalizer");
+const { createRequestId } = require("./approval-flow");
 
 const isMac = process.platform === "darwin";
 const isLinux = process.platform === "linux";
@@ -805,6 +807,26 @@ function notifyPermissionResolved(permEntry, reason) {
 }
 
 function addPendingPermission(permEntry, reason = "added") {
+  if (permEntry && !permEntry.requestId) {
+    try {
+      const approvalRequest = buildApprovalRequestFromPermission(permEntry, {
+        timeoutSeconds: typeof ctx.getFeishuApprovalTimeoutSeconds === "function"
+          ? ctx.getFeishuApprovalTimeoutSeconds()
+          : undefined,
+        includeRaw: false,
+      });
+      permEntry.requestId = approvalRequest.requestId;
+      permEntry.approvalRequest = approvalRequest;
+      permEntry.operationType = permEntry.operationType || approvalRequest.operationType;
+      permEntry.filePath = permEntry.filePath || approvalRequest.filePath;
+      permEntry.command = permEntry.command || approvalRequest.command;
+      permEntry.projectPath = permEntry.projectPath || approvalRequest.projectPath;
+      permEntry.riskLevel = permEntry.riskLevel || approvalRequest.riskLevel;
+      permEntry.timeoutSeconds = permEntry.timeoutSeconds || approvalRequest.timeoutSeconds;
+    } catch (err) {
+      permLog(`approval request normalization failed: ${err && err.message ? err.message : err}`);
+    }
+  }
   pendingPermissions.push(permEntry);
   notifyPermissionsChanged(reason);
   return permEntry;
@@ -1006,6 +1028,43 @@ function getTelegramApprovalClient() {
   return ctx.telegramApprovalClient || null;
 }
 
+function getFeishuApprovalClient() {
+  if (typeof ctx.getFeishuApprovalClient === "function") {
+    try { return ctx.getFeishuApprovalClient(); } catch (err) {
+      permLog(`feishu remote approval client lookup failed: ${compactRemoteApprovalText(err && err.message ? err.message : err, 200)}`);
+      return null;
+    }
+  }
+  return ctx.feishuApprovalClient || null;
+}
+
+function getRemoteApprovalClients() {
+  return [getTelegramApprovalClient(), getFeishuApprovalClient()].filter((client) => {
+    if (!client || typeof client.requestApproval !== "function") return false;
+    if (typeof client.isEnabled === "function" && !client.isEnabled()) return false;
+    return true;
+  });
+}
+
+function notifyFeishuLocalApprovalResolved(permEntry, behavior) {
+  if (!permEntry || !permEntry.requestId) return;
+  const client = getFeishuApprovalClient();
+  if (!client || typeof client.localApprovalResolved !== "function") return;
+  Promise.resolve(client.localApprovalResolved({
+    requestId: permEntry.requestId,
+    action: behavior === "deny" ? "deny" : "allow",
+    source: "local",
+    operatorId: "local",
+    operatorName: "本地审批",
+  })).then((result) => {
+    if (result && result.ok === false) {
+      permLog(`feishu local approval sync skipped request=${permEntry.requestId} reason=${compactRemoteApprovalText(result.reason || result.error || "unknown", 120)}`);
+    }
+  }).catch((err) => {
+    permLog(`feishu local approval sync failed request=${permEntry.requestId}: ${compactRemoteApprovalText(err && err.message ? err.message : err, 200)}`);
+  });
+}
+
 function cancelRemoteApproval(permEntry) {
   const controller = permEntry && permEntry.remoteApprovalAbortController;
   if (!controller) return;
@@ -1047,61 +1106,65 @@ function maybeStartRemoteApproval(permEntry) {
   // entry is already gone from the pending list it was resolved (auto-approved
   // or otherwise) — don't fire a Telegram card for a closed request.
   if (pendingPermissions.indexOf(permEntry) === -1) return false;
-  const client = getTelegramApprovalClient();
-  if (!client || typeof client.requestApproval !== "function") return false;
-  if (typeof client.isEnabled === "function" && !client.isEnabled()) return false;
+  const clients = getRemoteApprovalClients();
+  if (!clients.length) return false;
 
   const payload = buildRemoteApprovalPayload(permEntry);
   if (!payload) return false;
+  if (!permEntry.requestId) permEntry.requestId = createRequestId();
 
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   if (controller) permEntry.remoteApprovalAbortController = controller;
 
-  let request;
-  try {
-    request = client.requestApproval(
-      payload,
-      controller ? { signal: controller.signal } : {}
-    );
-  } catch (err) {
-    if (controller && permEntry.remoteApprovalAbortController === controller) {
-      permEntry.remoteApprovalAbortController = null;
+  let started = false;
+  for (const client of clients) {
+    let request;
+    try {
+      request = client.requestApproval(
+        { ...payload, requestId: permEntry.requestId },
+        controller ? { signal: controller.signal } : {}
+      );
+      started = true;
+    } catch (err) {
+      permLog(`remote approval failed: ${compactRemoteApprovalText(err && err.message ? err.message : err, 200)}`);
+      continue;
     }
-    permLog(`telegram remote approval failed: ${compactRemoteApprovalText(err && err.message ? err.message : err, 200)}`);
-    return false;
-  }
 
-  Promise.resolve(request)
-    .then((decision) => {
-      const normalized = normalizeRemoteApprovalDecision(decision);
-      if (!normalized) {
-        if (decision) permLog(`telegram remote approval ignored decision=${compactRemoteApprovalText(decision, 40)}`);
-        return;
-      }
-      if (pendingPermissions.indexOf(permEntry) === -1) return;
-      if (normalized.action === "allow" || normalized.action === "deny") {
-        resolvePermissionEntry(permEntry, normalized.action);
-        return;
-      }
-      if (!isRemoteRichApprovalSupported(permEntry)) {
-        permLog(`telegram remote approval ignored rich decision for agent=${compactRemoteApprovalText(permEntry.agentId || "unknown", 80)}`);
-        return;
-      }
-      if (!applyPermissionSuggestion(permEntry, normalized.index, { requireResolved: true })) {
-        permLog(`telegram remote approval ignored invalid suggestion index=${normalized.index}`);
-        return;
-      }
-      resolvePermissionEntry(permEntry, "allow");
-    })
-    .catch((err) => {
-      permLog(`telegram remote approval failed: ${compactRemoteApprovalText(err && err.message ? err.message : err, 200)}`);
-    })
-    .finally(() => {
-      if (controller && permEntry.remoteApprovalAbortController === controller) {
-        permEntry.remoteApprovalAbortController = null;
-      }
-    });
-  return true;
+    Promise.resolve(request)
+      .then((decision) => {
+        const normalized = normalizeRemoteApprovalDecision(decision);
+        if (!normalized) {
+          if (decision) permLog(`remote approval ignored decision=${compactRemoteApprovalText(decision, 40)}`);
+          return;
+        }
+        if (pendingPermissions.indexOf(permEntry) === -1) return;
+        if (normalized.action === "allow" || normalized.action === "deny") {
+          resolvePermissionEntry(permEntry, normalized.action);
+          return;
+        }
+        if (!isRemoteRichApprovalSupported(permEntry)) {
+          permLog(`remote approval ignored rich decision for agent=${compactRemoteApprovalText(permEntry.agentId || "unknown", 80)}`);
+          return;
+        }
+        if (!applyPermissionSuggestion(permEntry, normalized.index, { requireResolved: true })) {
+          permLog(`remote approval ignored invalid suggestion index=${normalized.index}`);
+          return;
+        }
+        resolvePermissionEntry(permEntry, "allow");
+      })
+      .catch((err) => {
+        permLog(`remote approval failed: ${compactRemoteApprovalText(err && err.message ? err.message : err, 200)}`);
+      })
+      .finally(() => {
+        if (controller && permEntry.remoteApprovalAbortController === controller) {
+          permEntry.remoteApprovalAbortController = null;
+        }
+      });
+  }
+  if (!started && controller && permEntry.remoteApprovalAbortController === controller) {
+    permEntry.remoteApprovalAbortController = null;
+  }
+  return started;
 }
 
 function applyPermissionSuggestion(perm, index, options = {}) {
@@ -1138,6 +1201,7 @@ function applyPermissionSuggestion(perm, index, options = {}) {
     }
   const idx = pendingPermissions.indexOf(permEntry);
   if (idx === -1) return;
+  notifyFeishuLocalApprovalResolved(permEntry, behavior);
   cancelRemoteApproval(permEntry);
 
   // Minimum display time: if bubble just appeared and dismiss is automatic

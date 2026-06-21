@@ -1,0 +1,5 @@
+
+> clawd-on-desk@0.10.0 start
+> node scripts/ensure-sidecar-binaries.js && node launch.js
+
+Missing darwin-x64 cc-connect-clawd sidecar; fetching pinned binary...

@@ -66,6 +66,15 @@ const ICONS = {
     '<path d="M22 2 15 22l-4-9-9-4 20-7Z"/>' +
     '</svg>',
 
+  // orbiting message channel
+  feishu:
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" width="100%" height="100%">' +
+    '<path d="M4 12a8 8 0 0 1 14.2-5"/>' +
+    '<path d="M20 12a8 8 0 0 1-14.2 5"/>' +
+    '<circle cx="12" cy="12" r="2.5"/>' +
+    '<path d="M18.5 6.5h.01M5.5 17.5h.01"/>' +
+    '</svg>',
+
   // plug
   "remote-ssh":
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" width="100%" height="100%">' +

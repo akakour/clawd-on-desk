@@ -412,4 +412,59 @@ describe("permission telegram remote approval", () => {
     assert.equal(signal.aborted, true);
     assert.equal(perm.pendingPermissions.indexOf(entry), -1);
   });
+
+  it("notifies Feishu when local approval resolves first", async () => {
+    const localResolved = [];
+    const client = {
+      isEnabled: () => true,
+      requestApproval: () => new Promise(() => {}),
+      localApprovalResolved: (payload) => { localResolved.push(payload); return Promise.resolve({ ok: true }); },
+    };
+    const perm = initPermission(makeCtx({
+      getTelegramApprovalClient: () => null,
+      getFeishuApprovalClient: () => client,
+    }));
+    const entry = makePermEntry();
+    perm.addPendingPermission(entry);
+
+    assert.equal(perm.maybeStartRemoteApproval(entry), true);
+    assert.ok(entry.requestId);
+    perm.resolvePermissionEntry(entry, "allow");
+    await flush();
+
+    assert.equal(localResolved.length, 1);
+    assert.equal(localResolved[0].requestId, entry.requestId);
+    assert.equal(localResolved[0].action, "allow");
+  });
+
+  it("starts Feishu remote approval as an additional approval source", async () => {
+    let resolveApproval;
+    const requests = [];
+    const client = {
+      isEnabled: () => true,
+      requestApproval: (payload, options) => {
+        requests.push({ payload, options });
+        return new Promise((resolve) => { resolveApproval = resolve; });
+      },
+    };
+    const perm = initPermission(makeCtx({
+      getTelegramApprovalClient: () => null,
+      getFeishuApprovalClient: () => client,
+    }));
+    const entry = makePermEntry();
+    perm.addPendingPermission(entry);
+
+    assert.equal(perm.maybeStartRemoteApproval(entry), true);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].payload.requestId, entry.requestId);
+
+    resolveApproval("allow");
+    await flush();
+    await flush();
+
+    assert.equal(perm.pendingPermissions.length, 0);
+    const body = JSON.parse(entry.res.captured.body);
+    assert.deepEqual(body.hookSpecificOutput.decision, { behavior: "allow" });
+  });
+
 });
